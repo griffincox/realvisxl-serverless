@@ -13,7 +13,7 @@ RUN pip install --break-system-packages --no-cache-dir \
       "transformers==5.27.1" \
       "accelerate==1.16.0" \
       "safetensors>=0.5.0" \
-      "huggingface-hub>=0.34.0,<2.0" \
+      "huggingface-hub>=2.4.0,<3.0" \
       Pillow numpy regex requests filelock tqdm protobuf
 
 # RealVisXL V5.0 (SG161222, Open RAIL++-M), pinned revision.

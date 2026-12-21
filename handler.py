@@ -49,13 +49,26 @@ SAMPLERS = (
     "ddim",
 )
 
+DEFAULT_NEGATIVE_PROMPT = (
+    "bad hands, bad anatomy, ugly, deformed, "
+    "(face asymmetry, eyes asymmetry, deformed eyes, deformed mouth, open mouth)"
+)
+
+# Defaults follow the model creator's recommended generation parameters:
+# DPM++ SDE Karras, 30+ steps, recommended negative prompt, and a hires-fix
+# refinement pass (DPM++ 2M Karras, 25+ steps, denoise 0.1-0.3, upscale 1.1-1.5).
 DEFAULTS: dict[str, Any] = {
     "steps": 30,
     "guidance_scale": 5.0,
     "guidance_rescale": 0.0,
-    "sampler": "dpmpp_2m_karras",
+    "sampler": "dpmpp_sde_karras",
     "clip_skip": 2,
     "strength": 0.6,
+    "hires_fix": True,
+    "hires_scale": 1.5,
+    "hires_steps": 25,
+    "hires_denoise": 0.2,
+    "hires_sampler": "dpmpp_2m_karras",
     "num_images": 1,
     "output_format": "png",
     "jpeg_quality": 95,
@@ -144,6 +157,23 @@ def _apply_scheduler(name: str) -> None:
     sched = _make_scheduler(name, _BASE_SCHEDULER_CONFIG)
     _TXT2IMG.scheduler = sched
     _IMG2IMG.scheduler = sched
+
+
+def _get_bool(inp: dict[str, Any], key: str, default: bool) -> bool:
+    v = inp.get(key, default)
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        low = v.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+    if isinstance(v, (int, float)):
+        return bool(v)
+    raise ValueError(f"{key} must be a boolean")
 
 
 def _decode_data_url(s: str) -> bytes:
@@ -301,9 +331,9 @@ def run_job(inp: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("prompt is required and must be a non-empty string")
     prompt = prompt.strip()
 
-    negative_prompt = inp.get("negative_prompt", "")
+    negative_prompt = inp.get("negative_prompt", DEFAULT_NEGATIVE_PROMPT)
     if negative_prompt is None:
-        negative_prompt = ""
+        negative_prompt = DEFAULT_NEGATIVE_PROMPT
     if not isinstance(negative_prompt, str):
         raise ValueError("negative_prompt must be a string")
     negative_prompt = negative_prompt.strip()
@@ -328,6 +358,13 @@ def run_job(inp: dict[str, Any]) -> dict[str, Any]:
         inp, "guidance_rescale", DEFAULTS["guidance_rescale"], 0.0, 1.0
     )
     strength = _get_number(inp, "strength", DEFAULTS["strength"], 0.0, 1.0)
+    hires_fix = _get_bool(inp, "hires_fix", DEFAULTS["hires_fix"])
+    hires_scale = _get_number(inp, "hires_scale", DEFAULTS["hires_scale"], 1.0, 2.0)
+    hires_steps = _get_int(inp, "hires_steps", DEFAULTS["hires_steps"], 1, 100)
+    hires_denoise = _get_number(inp, "hires_denoise", DEFAULTS["hires_denoise"], 0.0, 1.0)
+    hires_sampler = str(inp.get("hires_sampler", DEFAULTS["hires_sampler"])).strip().lower()
+    if hires_sampler not in SAMPLERS:
+        raise ValueError(f"hires_sampler must be one of: {', '.join(SAMPLERS)}")
     clip_skip = _get_int(inp, "clip_skip", DEFAULTS["clip_skip"], 0, 12)
     num_images = _get_int(
         inp, "num_images", inp.get("num_images_per_prompt", DEFAULTS["num_images"]), 1, MAX_NUM_IMAGES
@@ -383,15 +420,40 @@ def run_job(inp: dict[str, Any]) -> dict[str, Any]:
         pipe = img2img if ref_image is not None else txt2img
         with torch.inference_mode():
             out = pipe(**kwargs)
-    gen_seconds = round(time.time() - t0, 2)
 
-    out_images = getattr(out, "images", out)
-    if isinstance(out_images, Image.Image):
-        out_images = [out_images]
-    else:
-        out_images = [x for x in out_images if isinstance(x, Image.Image)]
-    if not out_images:
-        raise RuntimeError("pipeline returned no images")
+        out_images = getattr(out, "images", out)
+        if isinstance(out_images, Image.Image):
+            out_images = [out_images]
+        else:
+            out_images = [x for x in out_images if isinstance(x, Image.Image)]
+        if not out_images:
+            raise RuntimeError("pipeline returned no images")
+
+        if hires_fix and hires_scale > 1.0 and hires_denoise > 0.0:
+            _apply_scheduler(hires_sampler)
+            refined: list[Image.Image] = []
+            for i, img in enumerate(out_images):
+                tw = _round_side(min(MAX_SIDE, img.width * hires_scale))
+                th = _round_side(min(MAX_SIDE, img.height * hires_scale))
+                up = img.resize((tw, th), Image.LANCZOS)
+                hgen = torch.Generator(device="cpu").manual_seed((seed + 1 + i) % (2**32))
+                hout = img2img(
+                    prompt=prompt,
+                    negative_prompt=negative_prompt if negative_prompt else None,
+                    image=up,
+                    strength=hires_denoise,
+                    num_inference_steps=hires_steps,
+                    guidance_scale=guidance_scale,
+                    guidance_rescale=guidance_rescale,
+                    clip_skip=clip_skip if clip_skip > 0 else None,
+                    num_images_per_prompt=1,
+                    output_type="pil",
+                    generator=hgen,
+                )
+                himgs = getattr(hout, "images", hout)
+                refined.append(himgs[0] if isinstance(himgs, (list, tuple)) else himgs)
+            out_images = refined
+    gen_seconds = round(time.time() - t0, 2)
 
     results = []
     for i, img in enumerate(out_images):
@@ -428,12 +490,18 @@ def run_job(inp: dict[str, Any]) -> dict[str, Any]:
         "mode": mode,
         "references": 1 if ref_image is not None else 0,
         "negative_prompt": negative_prompt,
+        "hires_fix": hires_fix,
         "output_format": "jpeg" if first["mime"] == "image/jpeg" else out_format,
         "generation_seconds": gen_seconds,
         "images": results,
     }
     if ref_image is not None:
         resp["strength"] = strength
+    if hires_fix:
+        resp["hires_scale"] = hires_scale
+        resp["hires_steps"] = hires_steps
+        resp["hires_denoise"] = hires_denoise
+        resp["hires_sampler"] = hires_sampler
     return resp
 
 
