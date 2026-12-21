@@ -51,6 +51,7 @@ COPY handler.py /opt/handler.py
 ENV REALVISXL_DIR=/opt/models/realvisxl \
     PYTHONUNBUFFERED=1 \
     HF_HUB_DISABLE_TELEMETRY=1 \
-    HF_HUB_OFFLINE=1
+    HF_HUB_OFFLINE=1 \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 CMD ["python", "-u", "/opt/handler.py"]

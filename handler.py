@@ -139,6 +139,8 @@ def get_pipes():
                 )
                 pipe.set_progress_bar_config(disable=True)
                 pipe.to("cuda")
+                # Tile VAE decode so hires passes (e.g. 1536x1536) fit on 24 GB cards.
+                pipe.vae.enable_tiling()
                 _BASE_SCHEDULER_CONFIG = dict(pipe.scheduler.config)
                 pipe.scheduler = _make_scheduler(DEFAULTS["sampler"], _BASE_SCHEDULER_CONFIG)
 
@@ -414,6 +416,8 @@ def run_job(inp: dict[str, Any]) -> dict[str, Any]:
 
     t0 = time.time()
     with _CALL_LOCK:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         _apply_scheduler(sampler)
         generator = torch.Generator(device="cpu").manual_seed(seed)
         kwargs["generator"] = generator
@@ -430,6 +434,8 @@ def run_job(inp: dict[str, Any]) -> dict[str, Any]:
             raise RuntimeError("pipeline returned no images")
 
         if hires_fix and hires_scale > 1.0 and hires_denoise > 0.0:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             _apply_scheduler(hires_sampler)
             refined: list[Image.Image] = []
             for i, img in enumerate(out_images):
